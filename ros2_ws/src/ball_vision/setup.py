@@ -14,6 +14,7 @@ setup(
     entry_points={
         "console_scripts": [
             "video_source = ball_vision.video_source:main",
+            "bag_source = ball_vision.bag_source:main",
             "detector = ball_vision.detector:main",
             "preview = ball_vision.preview:main",
             "review = ball_vision.review:main",

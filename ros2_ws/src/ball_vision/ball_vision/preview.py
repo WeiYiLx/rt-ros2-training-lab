@@ -1,8 +1,12 @@
+from pathlib import Path
 from time import monotonic_ns
 
+import cv2
 import rclpy
+from cv_bridge import CvBridge
 from rclpy.node import Node
 from sensor_msgs.msg import Image
+from std_srvs.srv import Trigger
 from vision_msgs.msg import Detection2DArray
 
 from .trace import Trace, image_qos, stamp_ns
@@ -14,6 +18,7 @@ class Preview(Node):
         self.max_age = self.declare_parameter("valid_age_ms", 100.0).value
         self.loss_ns = int(self.declare_parameter("stream_timeout_s", 0.5).value * 1e9)
         self.live = self.declare_parameter("use_live_age", True).value
+        self.snapshot_dir = self.declare_parameter("snapshot_dir", "runs/snapshots").value
         trace_dir = self.declare_parameter("trace_dir", "").value
         self.trace = Trace(trace_dir, "preview", ["stamp_ns", "receive_ns", "age_ms", "detections"])
         self.received = 0
@@ -22,10 +27,12 @@ class Preview(Node):
         self.last_seen = None
         self.last_stamp = None
         self.state = "WAITING"
+        self.bridge = CvBridge()
         self.create_subscription(Detection2DArray, "/ball/detection", self.receive, 10)
         self.latest_debug_image = None
         if self.declare_parameter("snapshot_input", False).value:
             self.create_subscription(Image, "/ball/debug_image", self.cache_image, image_qos(1))
+        self.create_service(Trigger, "/preview/save_snapshot", self.save_snapshot)
         self.create_timer(0.025, self.check_timeout)
         self.create_timer(1.0, self.report)
 
@@ -63,6 +70,29 @@ class Preview(Node):
 
     def cache_image(self, message):
         self.latest_debug_image = message
+
+    def save_snapshot(self, request, response):
+        if self.latest_debug_image is None:
+            response.success = False
+            response.message = "No annotated image available yet; snapshot not saved"
+            self.get_logger().warning(f"Snapshot rejected: {response.message}")
+            return response
+        try:
+            frame = self.bridge.imgmsg_to_cv2(self.latest_debug_image, desired_encoding="bgr8")
+            directory = Path(self.snapshot_dir).expanduser().resolve()
+            directory.mkdir(parents=True, exist_ok=True)
+            stamp = stamp_ns(self.latest_debug_image.header)
+            path = directory / f"snapshot_{stamp}.png"
+            if not cv2.imwrite(str(path), frame):
+                raise OSError(f"Could not write {path}")
+            response.success = True
+            response.message = f"Saved snapshot to {path}"
+            self.get_logger().info(response.message)
+        except (OSError, RuntimeError, ValueError) as error:
+            response.success = False
+            response.message = f"Failed to save snapshot: {error}"
+            self.get_logger().error(response.message)
+        return response
 
 
 def main():

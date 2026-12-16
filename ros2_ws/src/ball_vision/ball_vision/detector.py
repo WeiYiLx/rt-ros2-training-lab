@@ -17,6 +17,7 @@ from .trace import Trace, image_qos, stamp_ns
 class Detector(Node):
     def __init__(self):
         super().__init__("detector")
+        self.mode = self.declare_parameter("mode", "debug").value
         depth = self.declare_parameter("subscription_depth", 10).value
         self.policy = self.declare_parameter("pending_policy", "inline").value
         self.delay = self.declare_parameter("simulated_delay_ms", 0).value / 1000
@@ -31,10 +32,13 @@ class Detector(Node):
         defaults = {p.name: p.value for p in self.get_parameters([
             "hsv_low", "hsv_high", "minimum_fill", "minimum_radius", "maximum_radius_fraction",
         ])}
-        if self.policy not in ("inline", "fifo") or depth < 1:
-            raise ValueError("Expected a positive subscription depth and inline or fifo.")
-        self.get_logger().info(f"Effective minimum_fill={defaults['minimum_fill']}")
+        if self.policy not in ("inline", "fifo", "latest") or depth < 1:
+            raise ValueError("Expected a positive subscription depth and inline, fifo or latest.")
         self.thresholds = defaults
+        self.get_logger().info(f"Effective minimum_fill={defaults['minimum_fill']}")
+        self.get_logger().info(
+            f"Mode={self.mode} effective thresholds: {self.threshold_summary()}"
+        )
         self.add_on_set_parameters_callback(self.validate)
         self.add_post_set_parameters_callback(self.load_thresholds)
         self.bridge = CvBridge()
@@ -43,12 +47,15 @@ class Detector(Node):
         self.debug = self.create_publisher(Image, "/ball/debug_image", image_qos(1))
         self.stop = Event()
         self.worker = None
+        capacity = {"fifo": 10, "latest": 1}.get(self.policy, 0)
         if self.policy != "inline":
-            self.pending = Queue(maxsize=10)
+            self.pending = Queue(maxsize=capacity)
             self.worker = Thread(target=self.drain, name="detection-worker", daemon=True)
             self.worker.start()
         self.create_subscription(Image, "/camera/image_raw", self.receive, image_qos(depth))
-        self.get_logger().info(f"subscription_depth={depth} pending_policy={self.policy}")
+        self.get_logger().info(
+            f"subscription_depth={depth} pending_policy={self.policy} pending_capacity={capacity}"
+        )
 
     def validate(self, parameters):
         proposed = self.thresholds | {p.name: p.value for p in parameters if p.name in self.thresholds}
@@ -62,8 +69,17 @@ class Detector(Node):
             return SetParametersResult(successful=False, reason="Invalid circle thresholds")
         return SetParametersResult(successful=True)
 
+    def threshold_summary(self):
+        return (
+            f"minimum_fill={self.thresholds['minimum_fill']!r} "
+            f"minimum_radius={self.thresholds['minimum_radius']!r} "
+            f"maximum_radius_fraction={self.thresholds['maximum_radius_fraction']!r} "
+            f"hsv_low={self.thresholds['hsv_low']} hsv_high={self.thresholds['hsv_high']}"
+        )
+
     def load_thresholds(self, parameters):
         self.thresholds = self.thresholds | {p.name: p.value for p in parameters if p.name in self.thresholds}
+        self.get_logger().info(f"Effective thresholds updated: {self.threshold_summary()}")
 
     def receive(self, msg):
         queued_ns = self.get_clock().now().nanoseconds
